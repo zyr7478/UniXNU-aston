@@ -94,13 +94,103 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # GitHub's release download answered 504 to brew for ipsw's archive in two runs (42464807991, 42470712683): retry, and if
-          # ipsw is still missing take the same archive through the GitHub API, which kept working, checked against its SHA-256.
-          for attempt in 1 2 3; do
-            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw && break
-            echo "::warning::brew install failed (attempt $attempt)"; sleep 45
-          done
           HB_PREFIX=$(brew --prefix)
+          if [ "$(uname -m)" = "arm64" ]; then
+            # GitHub's release download answered 504 to brew for ipsw's archive in two runs (42464807991, 42470712683): retry, and if
+            # ipsw is still missing take the same archive through the GitHub API, which kept working, checked against its SHA-256.
+            for attempt in 1 2 3; do
+              brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw && break
+              echo "::warning::brew install failed (attempt $attempt)"; sleep 45
+            done
+          else
+            # x86_64 macOS runners (macos-26-intel) no longer have Homebrew bottles for llvm/cmake/glslang/shaderc/spirv-tools.
+            # Avoid multi-hour source builds by reusing preinstalled llvm@20/cmake/ninja/pkgconf/zstd/rustup, fetching prebuilt
+            # sonoma bottles for lld@20 & bison, installing LunarG Vulkan SDK (glslangValidator/glslc/spirv-val), and quick-building
+            # tiny C tools (dtc without yaml, mtools).
+            FAST_TOOLS="$RUNNER_TEMP/fast-tools"
+            mkdir -p "$FAST_TOOLS/bin"
+
+            # 1) Reuse preinstalled Homebrew llvm@20 and alias opt/llvm -> opt/llvm@20 for scripts calling `brew --prefix llvm`.
+            LLVM20="$(brew --prefix llvm@20)"
+            [ -x "$LLVM20/bin/llvm-objcopy" ] || { echo "preinstalled llvm@20 missing at $LLVM20"; exit 1; }
+            ln -sfn "$LLVM20" "$HB_PREFIX/opt/llvm"
+            if [ ! -e /opt/homebrew/opt/llvm ]; then
+              sudo mkdir -p /opt/homebrew/opt
+              sudo ln -sfn "$LLVM20" /opt/homebrew/opt/llvm
+            fi
+
+            # 2) Fetch prebuilt x86_64 sonoma bottle for lld@20 (1.8 MiB) and rewrite @@HOMEBREW_PREFIX@@ to $HB_PREFIX.
+            LLD_SHA="d4a01c675382bd918542b3a035a8731dd338c94cf1d67769fa2aa5cc84ef4a15"
+            LLD_TOK=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/lld/20:pull" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+            curl -fsSL -H "Authorization: Bearer $LLD_TOK" "https://ghcr.io/v2/homebrew/core/lld/20/blobs/sha256:$LLD_SHA" -o "$RUNNER_TEMP/lld20.tar.gz"
+            mkdir -p "$FAST_TOOLS/lld-extract"
+            tar -xzf "$RUNNER_TEMP/lld20.tar.gz" -C "$FAST_TOOLS/lld-extract"
+            LLD_DIR=$(echo "$FAST_TOOLS/lld-extract"/lld@20/*)
+            for bin in "$LLD_DIR"/bin/lld "$LLD_DIR"/lib/*.dylib; do
+              [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+              chmod u+w "$bin"
+              while IFS= read -r dep; do
+                case "$dep" in
+                  @@HOMEBREW_PREFIX@@/*)
+                    newdep="${HB_PREFIX}${dep#@@HOMEBREW_PREFIX@@}"
+                    install_name_tool -change "$dep" "$newdep" "$bin" || true
+                    ;;
+                esac
+              done < <(otool -L "$bin" | tail -n +2 | awk '{print $1}')
+              idname=$(otool -D "$bin" | tail -n +2 | head -n1 || true)
+              case "$idname" in
+                @@HOMEBREW_PREFIX@@/*)
+                  install_name_tool -id "${LLD_DIR}${idname#@@HOMEBREW_PREFIX@@/opt/lld@20}" "$bin" || true
+                  ;;
+              esac
+              codesign --force -s - "$bin" >/dev/null 2>&1 || true
+            done
+            ln -sfn "$LLD_DIR" "$HB_PREFIX/opt/lld"
+            sudo ln -sfn "$LLD_DIR" /opt/homebrew/opt/lld
+            "$LLD_DIR/bin/ld.lld" --version
+            "$LLD_DIR/bin/lld-link" --version
+
+            # 3) Fetch prebuilt x86_64 sonoma bottle for bison (1.1 MiB, zero Homebrew dylib deps).
+            BISON_SHA=$(curl -fsSL "https://formulae.brew.sh/api/formula/bison.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bottle"]["stable"]["files"]["sonoma"]["sha256"])')
+            BISON_TOK=$(curl -fsSL "https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/bison:pull" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+            curl -fsSL -H "Authorization: Bearer $BISON_TOK" "https://ghcr.io/v2/homebrew/core/bison/blobs/sha256:$BISON_SHA" -o "$RUNNER_TEMP/bison.tar.gz"
+            mkdir -p "$FAST_TOOLS/bison-extract"
+            tar -xzf "$RUNNER_TEMP/bison.tar.gz" -C "$FAST_TOOLS/bison-extract"
+            BISON_DIR=$(echo "$FAST_TOOLS/bison-extract"/bison/*)
+            ln -sfn "$BISON_DIR" "$HB_PREFIX/opt/bison"
+
+            # 4) Quick-build tiny C tools: dtc (NO_YAML=1, ~5s) and mtools (~10s).
+            (
+              cd "$RUNNER_TEMP"
+              curl -fsSL "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.8.1.tar.xz" -o dtc.tar.xz
+              tar -xf dtc.tar.xz
+              make -C dtc-1.8.1 -j"$(sysctl -n hw.ncpu)" NO_YAML=1 NO_PYTHON=1 dtc fdtget fdtput
+              cp dtc-1.8.1/dtc dtc-1.8.1/fdtget dtc-1.8.1/fdtput "$FAST_TOOLS/bin/"
+            )
+            (
+              cd "$RUNNER_TEMP"
+              curl -fsSL "https://ftpmirror.gnu.org/mtools/mtools-4.0.51.tar.gz" -o mtools.tar.gz
+              tar -xzf mtools.tar.gz
+              cd mtools-4.0.51
+              ./configure --prefix="$FAST_TOOLS" --without-x >/dev/null
+              make -j"$(sysctl -n hw.ncpu)" >/dev/null
+              make install >/dev/null
+            )
+
+            # 5) Install LunarG Vulkan SDK (universal macOS binaries: glslangValidator, glslc, spirv-val) in ~20s.
+            (
+              cd "$RUNNER_TEMP"
+              curl -fsSL "https://sdk.lunarg.com/sdk/download/latest/mac/vulkan-sdk.zip" -o vulkansdk.zip
+              unzip -q vulkansdk.zip -d vulkansdk-installer
+              APP=$(echo vulkansdk-installer/vulkansdk-macOS-*.app)
+              EXE=$(echo "$APP"/Contents/MacOS/vulkansdk-macOS-*)
+              "$EXE" --root "$FAST_TOOLS/vulkansdk" --accept-licenses --default-answer --confirm-command install com.lunarg.vulkan.core
+              rm -rf vulkansdk.zip vulkansdk-installer
+            )
+            echo "$FAST_TOOLS/bin" >> "$GITHUB_PATH"
+            echo "$FAST_TOOLS/vulkansdk/macOS/bin" >> "$GITHUB_PATH"
+            export PATH="$FAST_TOOLS/bin:$FAST_TOOLS/vulkansdk/macOS/bin:$PATH"
+          fi
           if ! command -v ipsw >/dev/null; then
             dir="$RUNNER_TEMP/ipsw"
             if [ "$(uname -m)" = "arm64" ]; then
@@ -123,10 +213,10 @@ jobs:
           # Fail fast, naming the tool, before the long build.
           export PATH="$HOME/.cargo/bin:$HB_PREFIX/opt/llvm/bin:$HB_PREFIX/opt/lld/bin:$HB_PREFIX/opt/bison/bin:$PATH"
           ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw glslangValidator glslc spirv-val; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy ld.lld; do
             [ -f "$HB_PREFIX/opt/llvm/bin/$t" ] || [ -f "$HB_PREFIX/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
           done
           [ -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h ] || { echo "missing Font.h"; ok=0; }
