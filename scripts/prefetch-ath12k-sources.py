@@ -31,6 +31,10 @@ def main():
             print(f'ok    {name}: {directory} exists')
             continue
         git('clone', '--depth', '1', '--branch', source['ref'], '--filter=blob:none', '--no-checkout', source['url'], str(directory))
+        head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        if head != source['commit']:
+            git('-C', str(directory), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', source['commit'])
+            git('-C', str(directory), 'update-ref', '--no-deref', 'HEAD', 'FETCH_HEAD')
         git('-C', str(directory), 'sparse-checkout', 'set', '--no-cone', *source['paths'])
         git('-C', str(directory), 'read-tree', '-mu', 'HEAD')
         head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
